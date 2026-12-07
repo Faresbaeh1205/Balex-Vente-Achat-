@@ -1,7 +1,7 @@
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
-httpx==0.28.1
-PyJWT==2.10.1
-cryptography==44.0.0
-supabase==2.11.0
-python-multipart==0.0.19
+fastapi
+uvicorn[standard]
+httpx
+PyJWT
+cryptography
+supabase
+python-multipart
