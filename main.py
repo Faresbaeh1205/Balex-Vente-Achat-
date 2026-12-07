@@ -18,7 +18,6 @@ from fastapi import (
     HTTPException,
     UploadFile,
     WebSocket,
-    WebSocketDisconnect,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -95,11 +94,11 @@ ALLOWED_IMAGE_TYPES = {
 }
 
 # ==============================================================================
-# 2. INITIALISATION FASTAPI, SUPABASE & WEBSOCKETS
+# 2. INITIALISATION FASTAPI, SUPABASE & WEBSOCKETS (DÉMARRAGE SÉCURISÉ)
 # ==============================================================================
 app = FastAPI(
     title="Balex Vente — SaaS Courtage Automobile de Luxe",
-    version="1.1.0",
+    version="1.3.0",
 )
 
 app.add_middleware(
@@ -110,8 +109,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-supabase_admin: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
-jwks_client = PyJWKClient(CLERK_JWKS_URL)
+
+def build_supabase_client() -> Client:
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
+
+supabase_admin: Client = build_supabase_client()
+
+try:
+    jwks_client: Optional[PyJWKClient] = PyJWKClient(CLERK_JWKS_URL, timeout=10)
+except Exception:
+    jwks_client = None
 
 try:
     rsa_public_key = serialization.load_pem_public_key(CLERK_PUBLIC_PEM.encode("utf-8"))
@@ -179,7 +187,7 @@ ws_manager = ConnectionManager()
 
 
 # ==============================================================================
-# 3. AUTHENTIFICATION CLERK & SYNCHRONISATION SUPABASE
+# 3. AUTHENTIFICATION CLERK & SYNCHRONISATION PROFIL SUPABASE
 # ==============================================================================
 async def fetch_clerk_user_details(clerk_user_id: str) -> Dict[str, Any]:
     url = f"{CLERK_BACKEND_API.rstrip('/')}/v1/users/{clerk_user_id}"
@@ -209,17 +217,18 @@ def verify_clerk_jwt_token(token: str) -> Dict[str, Any]:
         "verify_aud": False,
     }
 
-    try:
-        signing_key = jwks_client.get_signing_key_from_jwt(token)
-        return jwt.decode(
-            token,
-            signing_key.key,
-            algorithms=["RS256"],
-            leeway=20,
-            options=decode_options,
-        )
-    except Exception:
-        pass
+    if jwks_client is not None:
+        try:
+            signing_key = jwks_client.get_signing_key_from_jwt(token)
+            return jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256"],
+                leeway=20,
+                options=decode_options,
+            )
+        except Exception:
+            pass
 
     if rsa_public_key is not None:
         try:
@@ -231,7 +240,7 @@ def verify_clerk_jwt_token(token: str) -> Dict[str, Any]:
                 options=decode_options,
             )
         except jwt.ExpiredSignatureError:
-            raise HTTPException(status_code=401, detail="Session expirée.")
+            raise HTTPException(status_code=401, detail="Session expirée. Reconnecte-toi.")
         except jwt.InvalidTokenError as exc:
             raise HTTPException(status_code=401, detail=f"Token Clerk rejeté : {exc}")
 
@@ -264,14 +273,20 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
     pub_meta = claims.get("public_metadata") or claims.get("metadata") or {}
     claimed_role = str(pub_meta.get("role", "")).lower().strip()
 
-    if not email or not full_name:
+    all_emails: Set[str] = {email} if email else set()
+    if not email or not full_name or (all_emails & ADMIN_EMAILS) == set():
         clerk_user = await fetch_clerk_user_details(clerk_user_id)
         if clerk_user:
             emails = clerk_user.get("email_addresses") or []
             primary_id = clerk_user.get("primary_email_address_id")
-            if emails:
-                primary = next((e for e in emails if e.get("id") == primary_id), emails[0])
-                email = (primary.get("email_address") or email).strip().lower()
+            for e_obj in emails:
+                addr = (e_obj.get("email_address") or "").strip().lower()
+                if addr:
+                    all_emails.add(addr)
+                    if e_obj.get("id") == primary_id:
+                        email = addr
+            if not email and emails:
+                email = (emails[0].get("email_address") or "").strip().lower()
             fn = clerk_user.get("first_name") or ""
             ln = clerk_user.get("last_name") or ""
             if f"{fn} {ln}".strip():
@@ -289,7 +304,7 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
     )
     existing_profile = existing_res.data[0] if existing_res.data else None
 
-    if email in ADMIN_EMAILS or claimed_role == "admin":
+    if (all_emails & ADMIN_EMAILS) or claimed_role == "admin":
         role = "admin"
     elif existing_profile and existing_profile.get("role") in ("admin", "seller", "buyer"):
         role = existing_profile["role"]
@@ -300,8 +315,14 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
 
     profile_payload = {
         "clerk_user_id": clerk_user_id,
-        "email": email or (existing_profile.get("email") if existing_profile else f"{clerk_user_id}@clerk.local"),
-        "full_name": full_name or (existing_profile.get("full_name") if existing_profile else "Membre Balex"),
+        "email": email
+        or (
+            existing_profile.get("email")
+            if existing_profile
+            else f"{clerk_user_id}@clerk.local"
+        ),
+        "full_name": full_name
+        or (existing_profile.get("full_name") if existing_profile else "Membre Balex"),
         "role": role,
         "wilaya": existing_profile.get("wilaya") if existing_profile else "Alger",
     }
@@ -330,9 +351,7 @@ async def get_current_user(
 
 
 def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    if user.get("role") != "admin" or (
-        ADMIN_EMAILS and user.get("email", "").lower() not in ADMIN_EMAILS
-    ):
+    if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Accès réservé à l'Administrateur.")
     return user
 
@@ -369,7 +388,9 @@ def sanitize_text(text: str) -> str:
     return re.sub(r"<[^>]*?>", "", text or "").strip()
 
 
-def format_vehicle_for_user(vehicle: Dict[str, Any], photos: List[Dict[str, Any]], user: Dict[str, Any]) -> Dict[str, Any]:
+def format_vehicle_for_user(
+    vehicle: Dict[str, Any], photos: List[Dict[str, Any]], user: Dict[str, Any]
+) -> Dict[str, Any]:
     role = user.get("role", "buyer")
     is_owner = vehicle.get("seller_clerk_id") == user.get("clerk_user_id")
 
@@ -424,7 +445,11 @@ def get_photos_map(vehicle_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
 # ==============================================================================
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
-    return {"status": "ok", "service": "Balex Vente SaaS", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {
+        "status": "ok",
+        "service": "Balex Vente SaaS",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @app.get("/api/me")
@@ -465,7 +490,9 @@ async def list_vehicles(user: Dict[str, Any] = Depends(get_current_user)) -> Dic
     uid = user["clerk_user_id"]
 
     if role == "admin":
-        v_res = supabase_admin.table("vehicles").select("*").order("created_at", desc=True).execute()
+        v_res = (
+            supabase_admin.table("vehicles").select("*").order("created_at", desc=True).execute()
+        )
         rows = v_res.data or []
     elif role == "seller":
         pub_res = (
@@ -483,7 +510,7 @@ async def list_vehicles(user: Dict[str, Any] = Depends(get_current_user)) -> Dic
             .execute()
         )
         by_id = {r["id"]: r for r in (pub_res.data or [])}
-        for r in (own_res.data or []):
+        for r in own_res.data or []:
             by_id[r["id"]] = r
         rows = list(by_id.values())
         rows.sort(key=lambda x: x.get("created_at") or "", reverse=True)
@@ -498,7 +525,11 @@ async def list_vehicles(user: Dict[str, Any] = Depends(get_current_user)) -> Dic
         rows = v_res.data or []
 
     photos_map = get_photos_map([r["id"] for r in rows])
-    return {"vehicles": [format_vehicle_for_user(r, photos_map.get(r["id"], []), user) for r in rows]}
+    return {
+        "vehicles": [
+            format_vehicle_for_user(r, photos_map.get(r["id"], []), user) for r in rows
+        ]
+    }
 
 
 @app.post("/api/vehicles", status_code=status.HTTP_201_CREATED)
@@ -525,71 +556,101 @@ async def create_vehicle(
 
     valid_files = [f for f in photos if f and f.filename]
     if len(valid_files) > MAX_PHOTOS_PER_VEHICLE:
-        raise HTTPException(status_code=400, detail=f"Maximum {MAX_PHOTOS_PER_VEHICLE} photos HD autorisées.")
-
-    if user.get("role") == "buyer":
-        supabase_admin.table("profiles").update({"role": "seller"}).eq(
-            "clerk_user_id", user["clerk_user_id"]
-        ).execute()
-        user["role"] = "seller"
-
-    vehicle_id = str(uuid.uuid4())
-    vehicle_record = {
-        "id": vehicle_id,
-        "seller_clerk_id": user["clerk_user_id"],
-        "brand": sanitize_text(brand),
-        "model": sanitize_text(model),
-        "trim": sanitize_text(trim),
-        "year": int(year),
-        "mileage_km": int(mileage_km),
-        "fuel_type": sanitize_text(fuel_type),
-        "transmission": sanitize_text(transmission),
-        "wilaya": sanitize_text(wilaya),
-        "description": sanitize_text(description),
-        "net_price_dzd": int(net_price_dzd),
-        "margin_dzd": 0,
-        "status": "pending_review",
-    }
-
-    v_insert = supabase_admin.table("vehicles").insert(vehicle_record).execute()
-    if not v_insert.data:
-        raise HTTPException(status_code=500, detail="Échec de l'enregistrement du véhicule.")
-    created_vehicle = v_insert.data[0]
-
-    uploaded_photos: List[Dict[str, Any]] = []
-    for idx, upload in enumerate(valid_files, start=1):
-        content_type = (upload.content_type or "").lower()
-        if content_type not in ALLOWED_IMAGE_TYPES:
-            raise HTTPException(status_code=400, detail=f"Format non supporté ({content_type}).")
-        file_bytes = await upload.read()
-        if len(file_bytes) == 0 or len(file_bytes) > MAX_PHOTO_BYTES:
-            raise HTTPException(status_code=400, detail=f"Photo #{idx} trop volumineuse (max 8 Mo).")
-
-        ext = ALLOWED_IMAGE_TYPES[content_type]
-        storage_path = f"{user['clerk_user_id']}/{vehicle_id}/photo_{idx:02d}_{uuid.uuid4().hex[:8]}{ext}"
-
-        supabase_admin.storage.from_(STORAGE_BUCKET).upload(
-            path=storage_path,
-            file=file_bytes,
-            file_options={"content-type": content_type, "upsert": "true"},
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {MAX_PHOTOS_PER_VEHICLE} photos HD autorisées.",
         )
-        public_url = supabase_admin.storage.from_(STORAGE_BUCKET).get_public_url(storage_path)
 
-        photo_row = {
-            "vehicle_id": vehicle_id,
-            "storage_path": storage_path,
-            "public_url": public_url,
-            "position": idx,
+    try:
+        if user.get("role") == "buyer":
+            supabase_admin.table("profiles").update({"role": "seller"}).eq(
+                "clerk_user_id", user["clerk_user_id"]
+            ).execute()
+            user["role"] = "seller"
+
+        vehicle_id = str(uuid.uuid4())
+        vehicle_record = {
+            "id": vehicle_id,
+            "seller_clerk_id": user["clerk_user_id"],
+            "brand": sanitize_text(brand),
+            "model": sanitize_text(model),
+            "trim": sanitize_text(trim),
+            "year": int(year),
+            "mileage_km": int(mileage_km),
+            "fuel_type": sanitize_text(fuel_type),
+            "transmission": sanitize_text(transmission),
+            "wilaya": sanitize_text(wilaya),
+            "description": sanitize_text(description),
+            "net_price_dzd": int(net_price_dzd),
+            "margin_dzd": 0,
+            "status": "pending_review",
         }
-        p_res = supabase_admin.table("vehicle_photos").insert(photo_row).execute()
-        if p_res.data:
-            uploaded_photos.append(p_res.data[0])
 
-    await ws_manager.broadcast_global(
-        {"type": "vehicle_submitted", "vehicle_id": vehicle_id, "status": "pending_review"}
-    )
+        v_insert = supabase_admin.table("vehicles").insert(vehicle_record).execute()
+        if not v_insert.data:
+            raise HTTPException(
+                status_code=500,
+                detail="Insertion refusée par Supabase (vérifie la table public.vehicles).",
+            )
+        created_vehicle = v_insert.data[0]
 
-    return {"vehicle": format_vehicle_for_user(created_vehicle, uploaded_photos, user)}
+        if valid_files:
+            try:
+                existing_buckets = [b.name for b in supabase_admin.storage.list_buckets()]
+                if STORAGE_BUCKET not in existing_buckets:
+                    supabase_admin.storage.create_bucket(STORAGE_BUCKET, options={"public": True})
+            except Exception:
+                pass
+
+        uploaded_photos: List[Dict[str, Any]] = []
+        for idx, upload in enumerate(valid_files, start=1):
+            content_type = (upload.content_type or "image/jpeg").lower()
+            if content_type not in ALLOWED_IMAGE_TYPES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Format non supporté ({content_type}). Utilisez JPG, PNG ou WEBP.",
+                )
+            file_bytes = await upload.read()
+            if len(file_bytes) == 0 or len(file_bytes) > MAX_PHOTO_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Photo #{idx} trop volumineuse (max 8 Mo).",
+                )
+
+            ext = ALLOWED_IMAGE_TYPES[content_type]
+            storage_path = (
+                f"{user['clerk_user_id']}/{vehicle_id}/photo_{idx:02d}_{uuid.uuid4().hex[:8]}{ext}"
+            )
+
+            supabase_admin.storage.from_(STORAGE_BUCKET).upload(
+                path=storage_path,
+                file=file_bytes,
+                file_options={"content-type": content_type},
+            )
+            public_url = supabase_admin.storage.from_(STORAGE_BUCKET).get_public_url(storage_path)
+
+            photo_row = {
+                "vehicle_id": vehicle_id,
+                "storage_path": storage_path,
+                "public_url": public_url,
+                "position": idx,
+            }
+            p_res = supabase_admin.table("vehicle_photos").insert(photo_row).execute()
+            if p_res.data:
+                uploaded_photos.append(p_res.data[0])
+
+        await ws_manager.broadcast_global(
+            {"type": "vehicle_submitted", "vehicle_id": vehicle_id, "status": "pending_review"}
+        )
+
+        return {"vehicle": format_vehicle_for_user(created_vehicle, uploaded_photos, user)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erreur Supabase : {str(exc)}",
+        )
 
 
 @app.patch("/api/admin/vehicles/{vehicle_id}/review")
@@ -602,7 +663,9 @@ async def admin_review_vehicle(
     if payload.status not in allowed_statuses:
         raise HTTPException(status_code=400, detail="Statut invalide.")
 
-    existing = supabase_admin.table("vehicles").select("*").eq("id", vehicle_id).limit(1).execute()
+    existing = (
+        supabase_admin.table("vehicles").select("*").eq("id", vehicle_id).limit(1).execute()
+    )
     if not existing.data:
         raise HTTPException(status_code=404, detail="Véhicule introuvable.")
 
@@ -633,7 +696,9 @@ async def list_negotiations(user: Dict[str, Any] = Depends(get_current_user)) ->
     uid = user["clerk_user_id"]
 
     if role == "admin":
-        n_res = supabase_admin.table("negotiations").select("*").order("created_at", desc=True).execute()
+        n_res = (
+            supabase_admin.table("negotiations").select("*").order("created_at", desc=True).execute()
+        )
         negs = n_res.data or []
     elif role == "buyer":
         n_res = (
@@ -684,7 +749,9 @@ async def start_negotiation(
     payload: NegotiationStartRequest,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    v_res = supabase_admin.table("vehicles").select("*").eq("id", payload.vehicle_id).limit(1).execute()
+    v_res = (
+        supabase_admin.table("vehicles").select("*").eq("id", payload.vehicle_id).limit(1).execute()
+    )
     if not v_res.data:
         raise HTTPException(status_code=404, detail="Véhicule introuvable.")
     vehicle = v_res.data[0]
@@ -727,7 +794,9 @@ async def start_negotiation(
         }
         m_ins = supabase_admin.table("messages").insert(msg_row).execute()
         if m_ins.data:
-            await ws_manager.broadcast_room(neg["id"], {"type": "new_message", "message": m_ins.data[0]})
+            await ws_manager.broadcast_room(
+                neg["id"], {"type": "new_message", "message": m_ins.data[0]}
+            )
 
     return {"negotiation": neg}
 
@@ -737,7 +806,9 @@ async def get_negotiation_messages(
     negotiation_id: str,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    neg_res = (
+        supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    )
     if not neg_res.data:
         raise HTTPException(status_code=404, detail="Salon introuvable.")
     neg = neg_res.data[0]
@@ -771,7 +842,9 @@ async def post_negotiation_message(
     if not clean_content:
         raise HTTPException(status_code=400, detail="Message vide.")
 
-    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    neg_res = (
+        supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    )
     if not neg_res.data:
         raise HTTPException(status_code=404, detail="Négociation introuvable.")
     neg = neg_res.data[0]
@@ -787,7 +860,9 @@ async def post_negotiation_message(
 
     if is_admin:
         sender_role = "admin"
-        sender_alias = "Courtier Balex (Superviseur)" if neg.get("meeting_unlocked") else "Courtier Balex"
+        sender_alias = (
+            "Courtier Balex (Superviseur)" if neg.get("meeting_unlocked") else "Courtier Balex"
+        )
     elif is_buyer:
         sender_role = "buyer"
         sender_alias = "Acheteur"
@@ -816,12 +891,16 @@ async def unlock_meeting(
     payload: UnlockMeetingRequest,
     admin: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
-    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    neg_res = (
+        supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    )
     if not neg_res.data:
         raise HTTPException(status_code=404, detail="Négociation introuvable.")
     neg = neg_res.data[0]
 
-    v_res = supabase_admin.table("vehicles").select("*").eq("id", neg["vehicle_id"]).limit(1).execute()
+    v_res = (
+        supabase_admin.table("vehicles").select("*").eq("id", neg["vehicle_id"]).limit(1).execute()
+    )
     vehicle = v_res.data[0] if v_res.data else {}
 
     agreed_price = payload.agreed_price_dzd or int(vehicle.get("public_price_dzd") or 0)
@@ -910,14 +989,18 @@ async def websocket_global(websocket: WebSocket, token: str = "") -> None:
 
 
 @app.websocket("/ws/negotiations/{negotiation_id}")
-async def websocket_negotiation(websocket: WebSocket, negotiation_id: str, token: str = "") -> None:
+async def websocket_negotiation(
+    websocket: WebSocket, negotiation_id: str, token: str = ""
+) -> None:
     try:
         user = await resolve_authenticated_user(token)
     except HTTPException:
         await websocket.close(code=4001)
         return
 
-    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    neg_res = (
+        supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
+    )
     if not neg_res.data:
         await websocket.close(code=4004)
         return
@@ -968,7 +1051,11 @@ async def websocket_negotiation(websocket: WebSocket, negotiation_id: str, token
 
                 if role == "admin":
                     s_role = "admin"
-                    s_alias = "Courtier Balex (Superviseur)" if cur_neg.get("meeting_unlocked") else "Courtier Balex"
+                    s_alias = (
+                        "Courtier Balex (Superviseur)"
+                        if cur_neg.get("meeting_unlocked")
+                        else "Courtier Balex"
+                    )
                 elif uid == cur_neg["buyer_clerk_id"]:
                     s_role = "buyer"
                     s_alias = "Acheteur"
@@ -994,7 +1081,7 @@ async def websocket_negotiation(websocket: WebSocket, negotiation_id: str, token
 
 
 # ==============================================================================
-# 7. FRONTEND INTÉGRÉ (AUTH CLERK CORRIGÉE + UX SALONS + NAVIGATION HISTORIQUE)
+# 7. FRONTEND INTÉGRÉ COMPLET (BALEX VENTE)
 # ==============================================================================
 FRONTEND_HTML = f"""<!DOCTYPE html>
 <html lang="fr" class="dark">
@@ -1083,12 +1170,11 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
           Vendez et achetez des véhicules de prestige en <span class="text-transparent bg-clip-text bg-gradient-to-r from-electric to-cyanlux">toute confidentialité</span>.
         </h1>
         <p class="text-slate-400 text-sm sm:text-base leading-relaxed">
-          Connectez-vous directement avec <strong>Google</strong> ou votre <strong>adresse email</strong> pour accéder au Showroom privé, déposer un véhicule (10 photos HD max) ou ouvrir l'espace Administrateur.
+          Connectez-vous avec <strong>Google</strong> ou votre <strong>adresse email</strong> pour accéder au Showroom privé, déposer un véhicule (jusqu'à 10 photos HD) ou ouvrir l'espace Administrateur.
         </p>
       </div>
 
       <div class="glass rounded-2xl p-4 sm:p-6 flex flex-col items-center justify-center min-h-[420px]">
-        <!-- Sélecteur direct Connexion / Inscription -->
         <div class="w-full max-w-[400px] grid grid-cols-2 gap-2 p-1 rounded-xl bg-obsidian border border-slate-800 mb-4">
           <button id="auth-mode-signin" onclick="renderClerkAuthWidget('signIn')" class="py-2 rounded-lg text-xs font-bold bg-electric text-white transition">
             Se connecter
@@ -1104,7 +1190,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
 
   <!-- DASHBOARD PRINCIPAL -->
   <main id="dashboard-screen" class="hidden max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
-    <!-- Barre de navigation des espaces -->
     <div class="glass rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <button onclick="navigateTo('showroom')" id="tab-showroom" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-electric text-white transition">
@@ -1242,9 +1327,8 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- SECTION 4 : SALONS DE NÉGOCIATION & MESSAGERIE TEMPS RÉEL (UX MOBILE + DESKTOP CLAIRE) -->
+    <!-- SECTION 4 : SALONS DE NÉGOCIATION & MESSAGERIE TEMPS RÉEL -->
     <section id="chat-section" class="glass rounded-2xl p-4 sm:p-6 space-y-4">
-      <!-- Barre d'accès rapide aux salons (résout le blocage mobile) -->
       <div class="p-3.5 rounded-xl bg-obsidian/80 border border-slate-800 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1255,15 +1339,13 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         </div>
 
         <div class="grid sm:grid-cols-2 gap-2.5">
-          <!-- Sélecteur des salons actifs -->
           <div>
             <label class="block text-[11px] text-slate-400 mb-1">Salons actifs :</label>
             <select id="salon-quick-select" onchange="if(this.value) selectNegotiation(this.value)" class="w-full px-3 py-2.5 rounded-xl bg-surface border border-cyanlux/40 text-xs sm:text-sm text-white">
-              <option value="">-- Aucun salon actif (démarre-en un à droite) --</option>
+              <option value="">-- Aucun salon actif --</option>
             </select>
           </div>
 
-          <!-- Démarrage direct d'un salon pour un véhicule -->
           <div>
             <label class="block text-[11px] text-slate-400 mb-1">Démarrer sur un véhicule :</label>
             <div class="flex gap-2">
@@ -1279,13 +1361,11 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       </div>
 
       <div class="grid lg:grid-cols-12 gap-5">
-        <!-- Liste visuelle des salons -->
         <div class="lg:col-span-4 space-y-2 border-b lg:border-b-0 lg:border-r border-slate-800 pb-3 lg:pb-0 lg:pr-4">
           <div class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Mes Salons</div>
           <div id="negotiations-list" class="space-y-2 max-h-[260px] lg:max-h-[380px] overflow-y-auto pr-1"></div>
         </div>
 
-        <!-- Zone de discussion -->
         <div class="lg:col-span-8 flex flex-col justify-between min-h-[360px]">
           <div id="chat-header" class="pb-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -1334,7 +1414,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       el.textContent = msg;
       el.classList.remove('hidden');
       clearTimeout(window._toastTimer);
-      window._toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+      window._toastTimer = setTimeout(() => el.classList.add('hidden'), 4500);
     }}
 
     function formatDZD(val) {{
@@ -1482,7 +1562,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         (!filterWilaya || (v.wilaya || '').toLowerCase().includes(filterWilaya))
       );
 
-      // Peupler le sélecteur rapide de démarrage de salon dans la zone Chat
       const quickVehicleSelect = document.getElementById('vehicle-quick-start-select');
       if (quickVehicleSelect) {{
         const allAvailable = vehiclesCache.filter(v => ['published', 'negotiating', 'meeting_unlocked'].includes(v.status));
@@ -1493,7 +1572,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       }}
 
       if (!publicVehicles.length) {{
-        grid.innerHTML = `<div class="col-span-full glass rounded-2xl p-8 text-center text-sm text-slate-400">Aucun véhicule publié pour le moment. ${{(currentUser?.role === 'admin') ? 'Va dans « Tour de Contrôle Admin » pour publier un véhicule soumis.' : 'Dépose un véhicule dans « Espace Vendeur » ou attends la validation du courtier.'}}</div>`;
+        grid.innerHTML = `<div class="col-span-full glass rounded-2xl p-8 text-center text-sm text-slate-400">Aucun véhicule publié pour le moment. ${{(currentUser?.role === 'admin') ? 'Ouvre « Tour de Contrôle Admin » pour valider la marge et publier un véhicule.' : 'Dépose un véhicule dans « Espace Vendeur » ou attends la publication du courtier.'}}</div>`;
       }} else {{
         grid.innerHTML = publicVehicles.map(v => {{
           const mainPhoto = (v.photos && v.photos[0]?.public_url) || '';
@@ -1623,7 +1702,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
 
       if (selectEl) {{
         if (!negotiationsCache.length) {{
-          selectEl.innerHTML = `<option value="">-- Aucun salon actif (démarre-en un à droite) --</option>`;
+          selectEl.innerHTML = `<option value="">-- Aucun salon actif --</option>`;
         }} else {{
           selectEl.innerHTML = negotiationsCache.map(n =>
             `<option value="${{n.id}}" ${{n.id === activeNegotiationId ? 'selected' : ''}}>${{n.vehicle_label || 'Véhicule'}} (${{n.meeting_unlocked ? 'Tripartite' : 'Filtré'}})</option>`
@@ -1737,7 +1816,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       const text = input.value.trim();
       if (!text) return;
 
-      // Si aucun salon n'est encore sélectionné mais qu'un salon existe, on sélectionne automatiquement le 1er
       if (!activeNegotiationId && negotiationsCache.length > 0) {{
         await selectNegotiation(negotiationsCache[0].id);
       }}
@@ -1842,7 +1920,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       const nData = await apiFetch('/api/negotiations');
       negotiationsCache = nData.negotiations || [];
       renderNegotiationsList();
-      // Sélection automatique du premier salon s'il existe et qu'aucun n'est actif
       if (!activeNegotiationId && negotiationsCache.length > 0) {{
         await selectNegotiation(negotiationsCache[0].id, false);
       }}
