@@ -16,20 +16,19 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
-    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from jwt import PyJWKClient
 from pydantic import BaseModel, Field
 from supabase import Client, create_client
 
 # ==============================================================================
-# 1. CONFIGURATION & CLÉS API (Injectées + surchargeables par ENV)
+# 1. CONFIGURATION & CLÉS API
 # ==============================================================================
 CLERK_PUBLISHABLE_KEY = os.getenv(
     "CLERK_PUBLISHABLE_KEY",
@@ -87,7 +86,7 @@ SUPABASE_SERVICE_ROLE_KEY = os.getenv(
 
 STORAGE_BUCKET = os.getenv("VEHICLE_PHOTOS_BUCKET", "vehicle-photos")
 MAX_PHOTOS_PER_VEHICLE = 10
-MAX_PHOTO_BYTES = 8 * 1024 * 1024  # 8 Mo max par photo HD
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -96,11 +95,11 @@ ALLOWED_IMAGE_TYPES = {
 }
 
 # ==============================================================================
-# 2. INITIALISATION FASTAPI, SUPABASE & GESTIONNAIRE WEBSOCKET TEMPS RÉEL
+# 2. INITIALISATION FASTAPI, SUPABASE & WEBSOCKETS
 # ==============================================================================
 app = FastAPI(
     title="Balex Vente — SaaS Courtage Automobile de Luxe",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -121,12 +120,8 @@ except Exception:
 
 
 class ConnectionManager:
-    """Gestionnaire temps réel multi-salons pour négociations & bascule Se Rencontrer."""
-
     def __init__(self) -> None:
-        # negotiation_id -> liste de (WebSocket, user_dict)
         self.rooms: Dict[str, List[tuple[WebSocket, Dict[str, Any]]]] = {}
-        # canal global pour mises à jour catalogue / statut véhicules
         self.global_clients: List[tuple[WebSocket, Dict[str, Any]]] = []
         self._lock = asyncio.Lock()
 
@@ -184,10 +179,9 @@ ws_manager = ConnectionManager()
 
 
 # ==============================================================================
-# 3. SÉCURITÉ CRYPTOGRAPHIQUE CLERK & SYNCHRONISATION PROFIL SUPABASE
+# 3. AUTHENTIFICATION CLERK & SYNCHRONISATION SUPABASE
 # ==============================================================================
 async def fetch_clerk_user_details(clerk_user_id: str) -> Dict[str, Any]:
-    """Récupère les métadonnées/emails fraîches depuis l'API Backend Clerk si besoin."""
     url = f"{CLERK_BACKEND_API.rstrip('/')}/v1/users/{clerk_user_id}"
     headers = {"Authorization": f"Bearer {CLERK_SECRET_KEY}"}
     try:
@@ -201,7 +195,6 @@ async def fetch_clerk_user_details(clerk_user_id: str) -> Dict[str, Any]:
 
 
 def verify_clerk_jwt_token(token: str) -> Dict[str, Any]:
-    """Vérifie la signature JWT Clerk via JWKS puis fallback sur la clé publique RSA."""
     if not token or token.count(".") != 2:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -216,59 +209,49 @@ def verify_clerk_jwt_token(token: str) -> Dict[str, Any]:
         "verify_aud": False,
     }
 
-    # Tentative 1 : JWKS Clerk officiel
     try:
         signing_key = jwks_client.get_signing_key_from_jwt(token)
-        claims = jwt.decode(
+        return jwt.decode(
             token,
             signing_key.key,
             algorithms=["RS256"],
-            leeway=15,
+            leeway=20,
             options=decode_options,
         )
-        return claims
     except Exception:
         pass
 
-    # Tentative 2 : Clé publique RSA PEM fournie
     if rsa_public_key is not None:
         try:
-            claims = jwt.decode(
+            return jwt.decode(
                 token,
                 rsa_public_key,
                 algorithms=["RS256"],
-                leeway=15,
+                leeway=20,
                 options=decode_options,
             )
-            return claims
         except jwt.ExpiredSignatureError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expirée. Veuillez vous reconnecter.",
-            )
+            raise HTTPException(status_code=401, detail="Session expirée.")
         except jwt.InvalidTokenError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Signature JWT Clerk rejetée : {exc}",
-            )
+            raise HTTPException(status_code=401, detail=f"Token Clerk rejeté : {exc}")
 
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Impossible de vérifier l'authenticité du token Clerk.",
-    )
+    raise HTTPException(status_code=401, detail="Impossible de vérifier le token Clerk.")
 
 
 async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
-    """Valide le JWT Clerk, détermine le rôle sécurisé et synchronise le profil Supabase."""
     claims = verify_clerk_jwt_token(token)
     clerk_user_id = claims.get("sub")
     if not clerk_user_id:
-        raise HTTPException(status_code=401, detail="Identifiant utilisateur absent du token.")
+        raise HTTPException(status_code=401, detail="Identifiant utilisateur absent.")
 
     email = (
         claims.get("email")
         or claims.get("primary_email")
-        or (claims.get("email_addresses")[0] if isinstance(claims.get("email_addresses"), list) and claims.get("email_addresses") else "")
+        or (
+            claims.get("email_addresses")[0]
+            if isinstance(claims.get("email_addresses"), list) and claims.get("email_addresses")
+            else ""
+        )
         or ""
     ).strip().lower()
 
@@ -281,7 +264,6 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
     pub_meta = claims.get("public_metadata") or claims.get("metadata") or {}
     claimed_role = str(pub_meta.get("role", "")).lower().strip()
 
-    # Si l'email ou le rôle n'est pas clair dans le JWT, interroger l'API Clerk
     if not email or not full_name:
         clerk_user = await fetch_clerk_user_details(clerk_user_id)
         if clerk_user:
@@ -298,8 +280,6 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
             if c_pub.get("role"):
                 claimed_role = str(c_pub.get("role")).lower().strip()
 
-    # Détermination stricte du rôle :
-    # L'admin n'est accordé qu'aux emails autorisés (fbaleh9@gmail.com) ou public_metadata.role == "admin"
     existing_res = (
         supabase_admin.table("profiles")
         .select("*")
@@ -331,8 +311,7 @@ async def resolve_authenticated_user(token: str) -> Dict[str, Any]:
         .upsert(profile_payload, on_conflict="clerk_user_id")
         .execute()
     )
-    saved_profile = upserted.data[0] if upserted.data else profile_payload
-    return saved_profile
+    return upserted.data[0] if upserted.data else profile_payload
 
 
 async def get_current_user(
@@ -346,10 +325,7 @@ async def get_current_user(
         token = x_clerk_token.strip()
 
     if not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentification requise (Bearer token Clerk).",
-        )
+        raise HTTPException(status_code=401, detail="Authentification requise.")
     return await resolve_authenticated_user(token)
 
 
@@ -357,15 +333,12 @@ def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str,
     if user.get("role") != "admin" or (
         ADMIN_EMAILS and user.get("email", "").lower() not in ADMIN_EMAILS
     ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Accès strictement réservé à l'Administrateur Balex Vente.",
-        )
+        raise HTTPException(status_code=403, detail="Accès réservé à l'Administrateur.")
     return user
 
 
 # ==============================================================================
-# 4. MODÈLES PYDANTIC & FILTRAGE OPAQUE DES DONNÉES
+# 4. MODÈLES & COURTAGE OPAQUE
 # ==============================================================================
 class ProfileUpdateRequest(BaseModel):
     full_name: Optional[str] = Field(default=None, max_length=120)
@@ -393,13 +366,10 @@ class UnlockMeetingRequest(BaseModel):
 
 
 def sanitize_text(text: str) -> str:
-    """Nettoie les balises dangereuses tout en préservant le texte légitime."""
-    cleaned = re.sub(r"<[^>]*?>", "", text or "")
-    return cleaned.strip()
+    return re.sub(r"<[^>]*?>", "", text or "").strip()
 
 
 def format_vehicle_for_user(vehicle: Dict[str, Any], photos: List[Dict[str, Any]], user: Dict[str, Any]) -> Dict[str, Any]:
-    """Applique la règle de courtage opaque selon le rôle de l'utilisateur."""
     role = user.get("role", "buyer")
     is_owner = vehicle.get("seller_clerk_id") == user.get("clerk_user_id")
 
@@ -425,11 +395,8 @@ def format_vehicle_for_user(vehicle: Dict[str, Any], photos: List[Dict[str, Any]
         "photos": sorted(photos, key=lambda p: p.get("position", 1)),
     }
 
-    # Le vendeur propriétaire voit son prix net garanti, mais jamais la marge opaque admin
     if is_owner or role == "admin":
         item["net_price_dzd"] = net_price
-
-    # Seul l'administrateur voit la marge commerciale secrète
     if role == "admin":
         item["margin_dzd"] = margin
 
@@ -453,15 +420,11 @@ def get_photos_map(vehicle_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
 
 
 # ==============================================================================
-# 5. ROUTES API REST SÉCURISÉES
+# 5. ROUTES API REST
 # ==============================================================================
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
-    return {
-        "status": "ok",
-        "service": "Balex Vente SaaS",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
+    return {"status": "ok", "service": "Balex Vente SaaS", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
 @app.get("/api/me")
@@ -481,8 +444,6 @@ async def update_me(
         updates["wilaya"] = sanitize_text(payload.wilaya)
     if payload.phone is not None:
         updates["phone"] = sanitize_text(payload.phone)
-
-    # Un utilisateur standard ne peut jamais s'auto-promouvoir admin
     if payload.preferred_role in ("seller", "buyer") and user.get("role") != "admin":
         updates["role"] = payload.preferred_role
 
@@ -495,23 +456,16 @@ async def update_me(
         .eq("clerk_user_id", user["clerk_user_id"])
         .execute()
     )
-    updated_user = res.data[0] if res.data else {**user, **updates}
-    return {"user": updated_user}
+    return {"user": res.data[0] if res.data else {**user, **updates}}
 
 
 @app.get("/api/vehicles")
 async def list_vehicles(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    """Retourne les véhicules selon le rôle : tous pour Admin, publiés + siens pour Vendeur, publiés pour Acheteur."""
     role = user.get("role", "buyer")
     uid = user["clerk_user_id"]
 
     if role == "admin":
-        v_res = (
-            supabase_admin.table("vehicles")
-            .select("*")
-            .order("created_at", desc=True)
-            .execute()
-        )
+        v_res = supabase_admin.table("vehicles").select("*").order("created_at", desc=True).execute()
         rows = v_res.data or []
     elif role == "seller":
         pub_res = (
@@ -544,8 +498,7 @@ async def list_vehicles(user: Dict[str, Any] = Depends(get_current_user)) -> Dic
         rows = v_res.data or []
 
     photos_map = get_photos_map([r["id"] for r in rows])
-    formatted = [format_vehicle_for_user(r, photos_map.get(r["id"], []), user) for r in rows]
-    return {"vehicles": formatted}
+    return {"vehicles": [format_vehicle_for_user(r, photos_map.get(r["id"], []), user) for r in rows]}
 
 
 @app.post("/api/vehicles", status_code=status.HTTP_201_CREATED)
@@ -563,22 +516,17 @@ async def create_vehicle(
     photos: List[UploadFile] = File(default=[]),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Soumission confidentielle d'un véhicule avec jusqu'à 10 photos HD."""
     if year < 1980 or year > 2027:
         raise HTTPException(status_code=400, detail="Année du véhicule invalide.")
     if mileage_km < 0 or mileage_km > 2_000_000:
         raise HTTPException(status_code=400, detail="Kilométrage invalide.")
     if net_price_dzd < 500_000 or net_price_dzd > 1_000_000_000:
-        raise HTTPException(status_code=400, detail="Prix net souhaité hors limites autorisées.")
+        raise HTTPException(status_code=400, detail="Prix net hors limites autorisées.")
 
     valid_files = [f for f in photos if f and f.filename]
     if len(valid_files) > MAX_PHOTOS_PER_VEHICLE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Maximum {MAX_PHOTOS_PER_VEHICLE} photos haute définition autorisées par véhicule.",
-        )
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_PHOTOS_PER_VEHICLE} photos HD autorisées.")
 
-    # Si l'utilisateur dépose un véhicule, on passe son profil en 'seller' (sauf admin)
     if user.get("role") == "buyer":
         supabase_admin.table("profiles").update({"role": "seller"}).eq(
             "clerk_user_id", user["clerk_user_id"]
@@ -612,16 +560,10 @@ async def create_vehicle(
     for idx, upload in enumerate(valid_files, start=1):
         content_type = (upload.content_type or "").lower()
         if content_type not in ALLOWED_IMAGE_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Format photo non supporté ({content_type}). Utilisez JPG, PNG ou WEBP.",
-            )
+            raise HTTPException(status_code=400, detail=f"Format non supporté ({content_type}).")
         file_bytes = await upload.read()
         if len(file_bytes) == 0 or len(file_bytes) > MAX_PHOTO_BYTES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Photo #{idx} trop volumineuse (max 8 Mo par photo).",
-            )
+            raise HTTPException(status_code=400, detail=f"Photo #{idx} trop volumineuse (max 8 Mo).")
 
         ext = ALLOWED_IMAGE_TYPES[content_type]
         storage_path = f"{user['clerk_user_id']}/{vehicle_id}/photo_{idx:02d}_{uuid.uuid4().hex[:8]}{ext}"
@@ -647,9 +589,7 @@ async def create_vehicle(
         {"type": "vehicle_submitted", "vehicle_id": vehicle_id, "status": "pending_review"}
     )
 
-    return {
-        "vehicle": format_vehicle_for_user(created_vehicle, uploaded_photos, user),
-    }
+    return {"vehicle": format_vehicle_for_user(created_vehicle, uploaded_photos, user)}
 
 
 @app.patch("/api/admin/vehicles/{vehicle_id}/review")
@@ -658,14 +598,11 @@ async def admin_review_vehicle(
     payload: AdminVehicleReviewRequest,
     admin: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
-    """L'administrateur fixe la marge commerciale opaque et publie/met à jour le véhicule."""
     allowed_statuses = {"pending_review", "published", "negotiating", "meeting_unlocked", "sold"}
     if payload.status not in allowed_statuses:
-        raise HTTPException(status_code=400, detail="Statut de véhicule invalide.")
+        raise HTTPException(status_code=400, detail="Statut invalide.")
 
-    existing = (
-        supabase_admin.table("vehicles").select("*").eq("id", vehicle_id).limit(1).execute()
-    )
+    existing = supabase_admin.table("vehicles").select("*").eq("id", vehicle_id).limit(1).execute()
     if not existing.data:
         raise HTTPException(status_code=404, detail="Véhicule introuvable.")
 
@@ -687,24 +624,16 @@ async def admin_review_vehicle(
         }
     )
 
-    return {
-        "vehicle": format_vehicle_for_user(updated_vehicle, photos, admin),
-    }
+    return {"vehicle": format_vehicle_for_user(updated_vehicle, photos, admin)}
 
 
 @app.get("/api/negotiations")
 async def list_negotiations(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    """Liste les négociations visibles selon le rôle (Admin : toutes ; Acheteur : les siennes ; Vendeur : uniquement si débloquées)."""
     role = user.get("role", "buyer")
     uid = user["clerk_user_id"]
 
     if role == "admin":
-        n_res = (
-            supabase_admin.table("negotiations")
-            .select("*")
-            .order("created_at", desc=True)
-            .execute()
-        )
+        n_res = supabase_admin.table("negotiations").select("*").order("created_at", desc=True).execute()
         negs = n_res.data or []
     elif role == "buyer":
         n_res = (
@@ -716,7 +645,6 @@ async def list_negotiations(user: Dict[str, Any] = Depends(get_current_user)) ->
         )
         negs = n_res.data or []
     else:
-        # Le vendeur n'a accès qu'aux salons où 'Se Rencontrer' a été déclenché
         n_res = (
             supabase_admin.table("negotiations")
             .select("*")
@@ -756,14 +684,7 @@ async def start_negotiation(
     payload: NegotiationStartRequest,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Démarre ou ouvre une négociation filtrée Acheteur <-> Admin pour un véhicule publié."""
-    v_res = (
-        supabase_admin.table("vehicles")
-        .select("*")
-        .eq("id", payload.vehicle_id)
-        .limit(1)
-        .execute()
-    )
+    v_res = supabase_admin.table("vehicles").select("*").eq("id", payload.vehicle_id).limit(1).execute()
     if not v_res.data:
         raise HTTPException(status_code=404, detail="Véhicule introuvable.")
     vehicle = v_res.data[0]
@@ -816,15 +737,9 @@ async def get_negotiation_messages(
     negotiation_id: str,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    neg_res = (
-        supabase_admin.table("negotiations")
-        .select("*")
-        .eq("id", negotiation_id)
-        .limit(1)
-        .execute()
-    )
+    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
     if not neg_res.data:
-        raise HTTPException(status_code=404, detail="Salon de négociation introuvable.")
+        raise HTTPException(status_code=404, detail="Salon introuvable.")
     neg = neg_res.data[0]
 
     role = user.get("role", "buyer")
@@ -834,10 +749,7 @@ async def get_negotiation_messages(
     is_seller_unlocked = uid == neg["seller_clerk_id"] and bool(neg.get("meeting_unlocked"))
 
     if not (is_admin or is_buyer or is_seller_unlocked):
-        raise HTTPException(
-            status_code=403,
-            detail="Accès refusé à ce salon (courtage opaque actif ou non participant).",
-        )
+        raise HTTPException(status_code=403, detail="Accès refusé à ce salon.")
 
     msgs = (
         supabase_admin.table("messages")
@@ -859,13 +771,7 @@ async def post_negotiation_message(
     if not clean_content:
         raise HTTPException(status_code=400, detail="Message vide.")
 
-    neg_res = (
-        supabase_admin.table("negotiations")
-        .select("*")
-        .eq("id", negotiation_id)
-        .limit(1)
-        .execute()
-    )
+    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
     if not neg_res.data:
         raise HTTPException(status_code=404, detail="Négociation introuvable.")
     neg = neg_res.data[0]
@@ -877,7 +783,7 @@ async def post_negotiation_message(
     is_seller_unlocked = uid == neg["seller_clerk_id"] and bool(neg.get("meeting_unlocked"))
 
     if not (is_admin or is_buyer or is_seller_unlocked):
-        raise HTTPException(status_code=403, detail="Non autorisé à envoyer un message ici.")
+        raise HTTPException(status_code=403, detail="Non autorisé.")
 
     if is_admin:
         sender_role = "admin"
@@ -910,25 +816,12 @@ async def unlock_meeting(
     payload: UnlockMeetingRequest,
     admin: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
-    """Bascule algorithmique « Se Rencontrer » : ouvre le salon tripartite Vendeur + Acheteur + Admin."""
-    neg_res = (
-        supabase_admin.table("negotiations")
-        .select("*")
-        .eq("id", negotiation_id)
-        .limit(1)
-        .execute()
-    )
+    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
     if not neg_res.data:
         raise HTTPException(status_code=404, detail="Négociation introuvable.")
     neg = neg_res.data[0]
 
-    v_res = (
-        supabase_admin.table("vehicles")
-        .select("*")
-        .eq("id", neg["vehicle_id"])
-        .limit(1)
-        .execute()
-    )
+    v_res = supabase_admin.table("vehicles").select("*").eq("id", neg["vehicle_id"]).limit(1).execute()
     vehicle = v_res.data[0] if v_res.data else {}
 
     agreed_price = payload.agreed_price_dzd or int(vehicle.get("public_price_dzd") or 0)
@@ -996,7 +889,7 @@ async def unlock_meeting(
 
 
 # ==============================================================================
-# 6. WEBSOCKETS TEMPS RÉEL (AUTHENTIFIÉS PAR JWT CLERK)
+# 6. WEBSOCKETS TEMPS RÉEL
 # ==============================================================================
 @app.websocket("/ws/global")
 async def websocket_global(websocket: WebSocket, token: str = "") -> None:
@@ -1012,31 +905,19 @@ async def websocket_global(websocket: WebSocket, token: str = "") -> None:
             raw = await websocket.receive_text()
             if raw == "ping":
                 await websocket.send_text("pong")
-    except WebSocketDisconnect:
-        await ws_manager.disconnect_global(websocket)
     except Exception:
         await ws_manager.disconnect_global(websocket)
 
 
 @app.websocket("/ws/negotiations/{negotiation_id}")
-async def websocket_negotiation(
-    websocket: WebSocket,
-    negotiation_id: str,
-    token: str = "",
-) -> None:
+async def websocket_negotiation(websocket: WebSocket, negotiation_id: str, token: str = "") -> None:
     try:
         user = await resolve_authenticated_user(token)
     except HTTPException:
         await websocket.close(code=4001)
         return
 
-    neg_res = (
-        supabase_admin.table("negotiations")
-        .select("*")
-        .eq("id", negotiation_id)
-        .limit(1)
-        .execute()
-    )
+    neg_res = supabase_admin.table("negotiations").select("*").eq("id", negotiation_id).limit(1).execute()
     if not neg_res.data:
         await websocket.close(code=4004)
         return
@@ -1069,7 +950,6 @@ async def websocket_negotiation(
                 content = sanitize_text(str(data.get("content", "")))
                 if not content:
                     continue
-                # Re-vérifier l'état courant du salon avant insertion
                 cur_res = (
                     supabase_admin.table("negotiations")
                     .select("*")
@@ -1109,20 +989,18 @@ async def websocket_negotiation(
                 await ws_manager.broadcast_room(
                     negotiation_id, {"type": "new_message", "message": saved}
                 )
-    except WebSocketDisconnect:
-        await ws_manager.disconnect_room(negotiation_id, websocket)
     except Exception:
         await ws_manager.disconnect_room(negotiation_id, websocket)
 
 
 # ==============================================================================
-# 7. FRONTEND INTÉGRÉ (BALEX VENTE — CLERK AUTH + DASHBOARD TEMPS RÉEL)
+# 7. FRONTEND INTÉGRÉ (AUTH CLERK CORRIGÉE + UX SALONS + NAVIGATION HISTORIQUE)
 # ==============================================================================
 FRONTEND_HTML = f"""<!DOCTYPE html>
 <html lang="fr" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>Balex Vente — Courtage Automobile de Luxe (Algérie)</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -1150,40 +1028,43 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
   ></script>
   <style>
     body {{ background-color: #07090E; color: #F8FAFC; font-family: Inter, system-ui, -apple-system, sans-serif; }}
-    .glass {{ background: rgba(17, 22, 34, 0.88); backdrop-filter: blur(14px); border: 1px solid rgba(0, 210, 255, 0.14); }}
+    .glass {{ background: rgba(17, 22, 34, 0.90); backdrop-filter: blur(14px); border: 1px solid rgba(0, 210, 255, 0.16); }}
     .electric-glow {{ box-shadow: 0 0 28px rgba(0, 123, 255, 0.28); }}
   </style>
 </head>
 <body class="min-h-screen bg-obsidian text-slate-100">
   <!-- NAVBAR -->
   <header class="sticky top-0 z-40 glass border-b border-slate-800/80">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-      <div class="flex items-center gap-3">
-        <!-- Logo Bleu Électrique Minimaliste -->
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-electric to-cyanlux p-[1.5px] electric-glow">
-          <div class="w-full h-full bg-obsidian rounded-[10px] flex items-center justify-center">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-              <path d="M4 17L11 5L15 12L20 7" stroke="#00D2FF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-              <circle cx="19" cy="17" r="3" stroke="#007BFF" stroke-width="2.2"/>
-            </svg>
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <button id="btn-nav-back" onclick="goBackSmart()" class="hidden px-2.5 py-1.5 rounded-xl bg-surface hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-cyanlux items-center gap-1 transition" title="Retour">
+          ← Retour
+        </button>
+        <div onclick="navigateTo('showroom')" class="flex items-center gap-2.5 cursor-pointer">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-electric to-cyanlux p-[1.5px] electric-glow">
+            <div class="w-full h-full bg-obsidian rounded-[10px] flex items-center justify-center">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                <path d="M4 17L11 5L15 12L20 7" stroke="#00D2FF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+                <circle cx="19" cy="17" r="3" stroke="#007BFF" stroke-width="2.2"/>
+              </svg>
+            </div>
           </div>
-        </div>
-        <div>
-          <div class="flex items-center gap-2">
-            <span class="font-bold tracking-tight text-lg text-white">BALEX VENTE</span>
-            <span class="text-[11px] px-2 py-0.5 rounded-full bg-electric/15 text-cyanlux border border-cyanlux/30 font-medium">ALGÉRIE • OPAQUE</span>
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="font-bold tracking-tight text-base sm:text-lg text-white">BALEX VENTE</span>
+              <span class="text-[10px] px-2 py-0.5 rounded-full bg-electric/15 text-cyanlux border border-cyanlux/30 font-medium">ALGÉRIE • OPAQUE</span>
+            </div>
           </div>
-          <p class="text-xs text-slate-400 hidden sm:block">Intermédiation automobile haut de gamme • Temps réel</p>
         </div>
       </div>
 
-      <div class="flex items-center gap-3">
-        <span id="ws-badge" class="hidden sm:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-400">
+      <div class="flex items-center gap-2 sm:gap-3">
+        <span id="ws-badge" class="hidden md:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-400">
           <span class="w-2 h-2 rounded-full bg-amber-400" id="ws-dot"></span>
           <span id="ws-label">Connexion...</span>
         </span>
-        <div id="user-pill" class="hidden items-center gap-2 px-3 py-1.5 rounded-xl bg-surface border border-slate-700/70 text-xs">
-          <span id="user-name" class="font-semibold text-white"></span>
+        <div id="user-pill" class="hidden items-center gap-2 px-2.5 py-1.5 rounded-xl bg-surface border border-slate-700/70 text-xs">
+          <span id="user-name" class="font-semibold text-white max-w-[110px] truncate"></span>
           <span id="user-role-badge" class="px-2 py-0.5 rounded-md font-bold uppercase text-[10px]"></span>
         </div>
         <div id="clerk-auth-area"></div>
@@ -1191,57 +1072,59 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     </div>
   </header>
 
-  <!-- ÉCRAN D'ACCUEIL / CONNEXION CLERK -->
-  <main id="auth-screen" class="max-w-5xl mx-auto px-4 py-14">
+  <!-- ÉCRAN DE CONNEXION / INSCRIPTION CLERK -->
+  <main id="auth-screen" class="max-w-5xl mx-auto px-4 py-10">
     <div class="grid lg:grid-cols-2 gap-8 items-center">
-      <div class="space-y-5">
+      <div class="space-y-4">
         <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-electric/10 border border-electric/30 text-cyanlux text-xs font-medium">
           Algorithme de Courtage Opaque & Salon Tripartite
         </div>
         <h1 class="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white">
           Vendez et achetez des véhicules de prestige en <span class="text-transparent bg-clip-text bg-gradient-to-r from-electric to-cyanlux">toute confidentialité</span>.
         </h1>
-        <p class="text-slate-400 text-base leading-relaxed">
-          Les vendeurs déposent leurs véhicules et jusqu'à <strong>10 photos HD</strong> avec leur prix net garanti. L'administrateur ajuste la marge en toute discrétion, négocie en temps réel et déclenche la bascule <strong>« Se Rencontrer »</strong>.
+        <p class="text-slate-400 text-sm sm:text-base leading-relaxed">
+          Connectez-vous directement avec <strong>Google</strong> ou votre <strong>adresse email</strong> pour accéder au Showroom privé, déposer un véhicule (10 photos HD max) ou ouvrir l'espace Administrateur.
         </p>
-        <div class="grid grid-cols-2 gap-3 pt-2 text-xs">
-          <div class="p-3.5 rounded-xl glass">
-            <div class="text-cyanlux font-semibold mb-1">10 Photos HD max</div>
-            <div class="text-slate-400">Stockage Supabase sécurisé & affichage instantané</div>
-          </div>
-          <div class="p-3.5 rounded-xl glass">
-            <div class="text-cyanlux font-semibold mb-1">Bascule « Se Rencontrer »</div>
-            <div class="text-slate-400">Salon tripartite Vendeur + Acheteur + Admin superviseur</div>
-          </div>
-        </div>
       </div>
 
-      <div class="glass rounded-2xl p-6 flex flex-col items-center justify-center min-h-[380px]">
-        <div id="clerk-sign-in" class="w-full flex justify-center"></div>
+      <div class="glass rounded-2xl p-4 sm:p-6 flex flex-col items-center justify-center min-h-[420px]">
+        <!-- Sélecteur direct Connexion / Inscription -->
+        <div class="w-full max-w-[400px] grid grid-cols-2 gap-2 p-1 rounded-xl bg-obsidian border border-slate-800 mb-4">
+          <button id="auth-mode-signin" onclick="renderClerkAuthWidget('signIn')" class="py-2 rounded-lg text-xs font-bold bg-electric text-white transition">
+            Se connecter
+          </button>
+          <button id="auth-mode-signup" onclick="renderClerkAuthWidget('signUp')" class="py-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition">
+            Créer un compte
+          </button>
+        </div>
+        <div id="clerk-auth-widget" class="w-full flex justify-center"></div>
       </div>
     </div>
   </main>
 
   <!-- DASHBOARD PRINCIPAL -->
-  <main id="dashboard-screen" class="hidden max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-    <!-- Barre de contrôle & sélecteur de mode -->
-    <div class="glass rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+  <main id="dashboard-screen" class="hidden max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <!-- Barre de navigation des espaces -->
+    <div class="glass rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
-        <button onclick="switchTab('showroom')" id="tab-showroom" class="px-4 py-2 rounded-xl text-sm font-semibold bg-electric text-white transition">
+        <button onclick="navigateTo('showroom')" id="tab-showroom" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-electric text-white transition">
           Showroom Acheteur
         </button>
-        <button onclick="switchTab('seller')" id="tab-seller" class="px-4 py-2 rounded-xl text-sm font-semibold bg-surface text-slate-300 hover:text-white border border-slate-700/60 transition">
+        <button onclick="navigateTo('seller')" id="tab-seller" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-surface text-slate-300 hover:text-white border border-slate-700/60 transition">
           Espace Vendeur (+10 Photos HD)
         </button>
-        <button onclick="switchTab('admin')" id="tab-admin" class="hidden px-4 py-2 rounded-xl text-sm font-semibold bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/40 transition">
+        <button onclick="navigateTo('admin')" id="tab-admin" class="hidden px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/40 transition">
           Tour de Contrôle Admin
+        </button>
+        <button onclick="scrollToChat()" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-cyanlux/15 text-cyanlux border border-cyanlux/30 hover:bg-cyanlux/25 transition">
+          Salons & Chat (<span id="nav-neg-count">0</span>)
         </button>
       </div>
 
       <div id="role-switcher-box" class="flex items-center gap-2 text-xs">
-        <span class="text-slate-400">Profil actif :</span>
-        <button onclick="setPreferredRole('buyer')" id="btn-role-buyer" class="px-3 py-1.5 rounded-lg bg-surface border border-slate-700 text-slate-200 hover:border-cyanlux">Acheteur</button>
-        <button onclick="setPreferredRole('seller')" id="btn-role-seller" class="px-3 py-1.5 rounded-lg bg-surface border border-slate-700 text-slate-200 hover:border-cyanlux">Vendeur</button>
+        <span class="text-slate-400">Mode :</span>
+        <button onclick="setPreferredRole('buyer')" id="btn-role-buyer" class="px-2.5 py-1.5 rounded-lg bg-surface border border-slate-700 text-slate-200 hover:border-cyanlux">Acheteur</button>
+        <button onclick="setPreferredRole('seller')" id="btn-role-seller" class="px-2.5 py-1.5 rounded-lg bg-surface border border-slate-700 text-slate-200 hover:border-cyanlux">Vendeur</button>
       </div>
     </div>
 
@@ -1249,29 +1132,29 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <section id="section-showroom" class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-xl font-bold text-white">Showroom Privé — Véhicules Disponibles</h2>
-          <p class="text-xs text-slate-400">Prix publics affichés en DZD • Négociation directe filtrée avec le courtier Balex</p>
+          <h2 class="text-lg sm:text-xl font-bold text-white">Showroom Privé — Véhicules Disponibles</h2>
+          <p class="text-xs text-slate-400">Clique sur « Négocier » pour ouvrir instantanément un salon chiffré avec le courtier Balex.</p>
         </div>
         <div class="flex items-center gap-2">
-          <input id="filter-wilaya" oninput="renderVehicles()" type="text" placeholder="Filtrer par wilaya (ex: Alger)..." class="px-3.5 py-2 rounded-xl bg-surface border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyanlux" />
-          <button onclick="refreshAll()" class="px-3.5 py-2 rounded-xl bg-surface hover:bg-slate-800 border border-slate-700 text-xs font-medium">Actualiser</button>
+          <input id="filter-wilaya" oninput="renderVehicles()" type="text" placeholder="Filtrer par wilaya..." class="px-3 py-2 rounded-xl bg-surface border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyanlux" />
+          <button onclick="refreshAll()" class="px-3 py-2 rounded-xl bg-surface hover:bg-slate-800 border border-slate-700 text-xs font-medium">Actualiser</button>
         </div>
       </div>
       <div id="vehicles-grid" class="grid md:grid-cols-2 lg:grid-cols-3 gap-5"></div>
     </section>
 
-    <!-- SECTION 2 : ESPACE VENDEUR (SOUMISSION JUSQU'À 10 PHOTOS HD) -->
+    <!-- SECTION 2 : ESPACE VENDEUR -->
     <section id="section-seller" class="hidden grid lg:grid-cols-12 gap-6">
-      <div class="lg:col-span-7 glass rounded-2xl p-6 space-y-4">
+      <div class="lg:col-span-7 glass rounded-2xl p-5 space-y-4">
         <div class="flex items-center justify-between">
           <div>
-            <h2 class="text-xl font-bold text-white">Déposer un Véhicule en Courtage Opaque</h2>
-            <p class="text-xs text-slate-400">Ton prix net souhaité reste confidentiel • Jusqu'à 10 photos HD</p>
+            <h2 class="text-lg sm:text-xl font-bold text-white">Déposer un Véhicule en Courtage Opaque</h2>
+            <p class="text-xs text-slate-400">Prix net confidentiel • Jusqu'à 10 photos haute définition</p>
           </div>
           <span class="text-xs px-2.5 py-1 rounded-lg bg-electric/15 text-cyanlux border border-cyanlux/30">Max 10 photos</span>
         </div>
 
-        <form id="seller-vehicle-form" onsubmit="submitSellerVehicle(event)" class="space-y-4">
+        <form id="seller-vehicle-form" onsubmit="submitSellerVehicle(event)" class="space-y-3.5">
           <div class="grid sm:grid-cols-3 gap-3">
             <div>
               <label class="block text-xs text-slate-400 mb-1">Marque *</label>
@@ -1298,7 +1181,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
             </div>
             <div>
               <label class="block text-xs text-slate-400 mb-1">Wilaya *</label>
-              <input name="wilaya" required placeholder="Alger, Oran, Tizi Ouzou..." class="w-full px-3 py-2 rounded-xl bg-surface border border-slate-700 text-sm text-white" />
+              <input name="wilaya" required placeholder="Alger, Oran..." class="w-full px-3 py-2 rounded-xl bg-surface border border-slate-700 text-sm text-white" />
             </div>
             <div>
               <label class="block text-xs text-slate-400 mb-1">Prix Net Vendeur (DZD) *</label>
@@ -1326,8 +1209,8 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
           </div>
 
           <div>
-            <label class="block text-xs text-slate-400 mb-1">Description & historique d'entretien</label>
-            <textarea name="description" rows="2" placeholder="État irréprochable, entretien complet, double des clés..." class="w-full px-3 py-2 rounded-xl bg-surface border border-slate-700 text-sm text-white"></textarea>
+            <label class="block text-xs text-slate-400 mb-1">Description & historique</label>
+            <textarea name="description" rows="2" placeholder="État irréprochable, carnet complet..." class="w-full px-3 py-2 rounded-xl bg-surface border border-slate-700 text-sm text-white"></textarea>
           </div>
 
           <div>
@@ -1342,64 +1225,96 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         </form>
       </div>
 
-      <div class="lg:col-span-5 glass rounded-2xl p-6 space-y-4">
-        <h3 class="text-lg font-bold text-white">Mes Véhicules Soumis</h3>
+      <div class="lg:col-span-5 glass rounded-2xl p-5 space-y-3">
+        <h3 class="text-base sm:text-lg font-bold text-white">Mes Véhicules Soumis</h3>
         <div id="seller-my-vehicles" class="space-y-3"></div>
       </div>
     </section>
 
-    <!-- SECTION 3 : TOUR DE CONTRÔLE ADMIN (MARGE OPAQUE + BASCULE SE RENCONTRER) -->
-    <section id="section-admin" class="hidden space-y-6">
-      <div class="glass rounded-2xl p-6 space-y-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="text-xl font-bold text-amber-300">Tour de Contrôle Administrateur — Marge Opaque</h2>
-            <p class="text-xs text-slate-400">Visible uniquement par toi (fbaleh9@gmail.com). Ajuste la marge en DZD et publie les véhicules.</p>
-          </div>
+    <!-- SECTION 3 : TOUR DE CONTRÔLE ADMIN -->
+    <section id="section-admin" class="hidden space-y-4">
+      <div class="glass rounded-2xl p-5 space-y-4">
+        <div>
+          <h2 class="text-lg sm:text-xl font-bold text-amber-300">Tour de Contrôle Administrateur — Marge Opaque</h2>
+          <p class="text-xs text-slate-400">Ajuste ta marge commerciale confidentielle et publie les véhicules dans le Showroom.</p>
         </div>
         <div id="admin-vehicles-list" class="space-y-3"></div>
       </div>
     </section>
 
-    <!-- SECTION MESSAGERIE TEMPS RÉEL & SALON TRIPARTITE « SE RENCONTRER » -->
-    <section class="glass rounded-2xl p-6 grid lg:grid-cols-12 gap-6">
-      <div class="lg:col-span-4 space-y-3 border-b lg:border-b-0 lg:border-r border-slate-800 pb-4 lg:pb-0 lg:pr-4">
-        <div class="flex items-center justify-between">
-          <h3 class="font-bold text-white">Salons de Négociation</h3>
-          <span class="text-[11px] text-cyanlux">Temps réel</span>
+    <!-- SECTION 4 : SALONS DE NÉGOCIATION & MESSAGERIE TEMPS RÉEL (UX MOBILE + DESKTOP CLAIRE) -->
+    <section id="chat-section" class="glass rounded-2xl p-4 sm:p-6 space-y-4">
+      <!-- Barre d'accès rapide aux salons (résout le blocage mobile) -->
+      <div class="p-3.5 rounded-xl bg-obsidian/80 border border-slate-800 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="font-bold text-white text-sm sm:text-base">1. Choisir ou démarrer un Salon de Négociation</h3>
+            <p class="text-[11px] text-slate-400">Sélectionne un salon existant ou démarre une discussion sur un véhicule publié :</p>
+          </div>
+          <span class="text-[11px] px-2.5 py-1 rounded-full bg-cyanlux/10 text-cyanlux border border-cyanlux/30">Temps réel WebSocket</span>
         </div>
-        <div id="negotiations-list" class="space-y-2 max-h-[420px] overflow-y-auto pr-1"></div>
+
+        <div class="grid sm:grid-cols-2 gap-2.5">
+          <!-- Sélecteur des salons actifs -->
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Salons actifs :</label>
+            <select id="salon-quick-select" onchange="if(this.value) selectNegotiation(this.value)" class="w-full px-3 py-2.5 rounded-xl bg-surface border border-cyanlux/40 text-xs sm:text-sm text-white">
+              <option value="">-- Aucun salon actif (démarre-en un à droite) --</option>
+            </select>
+          </div>
+
+          <!-- Démarrage direct d'un salon pour un véhicule -->
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Démarrer sur un véhicule :</label>
+            <div class="flex gap-2">
+              <select id="vehicle-quick-start-select" class="flex-1 px-3 py-2.5 rounded-xl bg-surface border border-slate-700 text-xs sm:text-sm text-white">
+                <option value="">-- Choisir un véhicule --</option>
+              </select>
+              <button type="button" onclick="quickStartSelectedVehicle()" class="px-3.5 py-2.5 rounded-xl bg-electric hover:bg-blue-600 text-white font-bold text-xs whitespace-nowrap">
+                Ouvrir Salon
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div class="lg:col-span-8 flex flex-col justify-between min-h-[420px]">
-        <div id="chat-header" class="pb-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div id="chat-title" class="font-bold text-white">Sélectionne ou démarre une négociation</div>
-            <div id="chat-subtitle" class="text-xs text-slate-400">Canal filtré Courtier ↔ Acheteur jusqu'à la bascule « Se Rencontrer »</div>
+      <div class="grid lg:grid-cols-12 gap-5">
+        <!-- Liste visuelle des salons -->
+        <div class="lg:col-span-4 space-y-2 border-b lg:border-b-0 lg:border-r border-slate-800 pb-3 lg:pb-0 lg:pr-4">
+          <div class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Mes Salons</div>
+          <div id="negotiations-list" class="space-y-2 max-h-[260px] lg:max-h-[380px] overflow-y-auto pr-1"></div>
+        </div>
+
+        <!-- Zone de discussion -->
+        <div class="lg:col-span-8 flex flex-col justify-between min-h-[360px]">
+          <div id="chat-header" class="pb-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div id="chat-title" class="font-bold text-white text-sm sm:text-base">Aucun salon sélectionné</div>
+              <div id="chat-subtitle" class="text-xs text-slate-400">Choisis un salon ci-dessus ou clique sur « Négocier » sur une voiture.</div>
+            </div>
+            <div id="admin-unlock-controls" class="hidden items-center gap-2">
+              <input id="agreed-price-input" type="number" min="100000" step="10000" placeholder="Prix convenu (DZD)" class="w-36 px-3 py-1.5 rounded-xl bg-surface border border-amber-500/40 text-xs text-white" />
+              <button onclick="unlockTripartiteMeeting()" class="px-3.5 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-obsidian font-extrabold text-xs hover:opacity-95 transition">
+                Se Rencontrer
+              </button>
+            </div>
           </div>
-          <div id="admin-unlock-controls" class="hidden items-center gap-2">
-            <input id="agreed-price-input" type="number" min="100000" step="10000" placeholder="Prix convenu (DZD)" class="w-40 px-3 py-1.5 rounded-xl bg-surface border border-amber-500/40 text-xs text-white" />
-            <button onclick="unlockTripartiteMeeting()" class="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-obsidian font-extrabold text-xs hover:opacity-95 transition">
-              Se Rencontrer
+
+          <div id="chat-messages" class="flex-1 py-4 space-y-3 max-h-[320px] overflow-y-auto px-1">
+            <div class="text-xs text-slate-500 text-center py-8">Sélectionne ou ouvre un salon ci-dessus pour envoyer des messages en temps réel.</div>
+          </div>
+
+          <form id="chat-form" onsubmit="sendChatMessage(event)" class="pt-3 border-t border-slate-800 flex gap-2">
+            <input id="chat-input" type="text" placeholder="Écrire un message sécurisé en temps réel..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-surface border border-slate-700 text-sm text-white focus:outline-none focus:border-cyanlux" />
+            <button id="chat-send-btn" type="submit" class="px-4 sm:px-5 py-2.5 rounded-xl bg-electric hover:bg-blue-600 text-white font-semibold text-sm transition">
+              Envoyer
             </button>
-          </div>
+          </form>
         </div>
-
-        <div id="chat-messages" class="flex-1 py-4 space-y-3 max-h-[340px] overflow-y-auto px-1">
-          <div class="text-xs text-slate-500 text-center py-10">Aucun salon actif. Clique sur « Négocier avec le courtier » sur un véhicule ou sélectionne un salon à gauche.</div>
-        </div>
-
-        <form id="chat-form" onsubmit="sendChatMessage(event)" class="pt-3 border-t border-slate-800 flex gap-2">
-          <input id="chat-input" type="text" placeholder="Écrire un message sécurisé en temps réel..." class="flex-1 px-4 py-2.5 rounded-xl bg-surface border border-slate-700 text-sm text-white focus:outline-none focus:border-cyanlux" />
-          <button type="submit" class="px-5 py-2.5 rounded-xl bg-electric hover:bg-blue-600 text-white font-semibold text-sm transition">
-            Envoyer
-          </button>
-        </form>
       </div>
     </section>
   </main>
 
-  <!-- TOAST NOTIFICATION -->
   <div id="toast" class="fixed bottom-5 right-5 z-50 hidden max-w-sm px-4 py-3 rounded-xl glass border border-cyanlux/40 text-xs text-white shadow-2xl"></div>
 
   <script>
@@ -1408,8 +1323,11 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     let vehiclesCache = [];
     let negotiationsCache = [];
     let activeNegotiationId = null;
+    let activeTab = 'showroom';
+    let navHistoryStack = ['showroom'];
     let roomWs = null;
     let globalWs = null;
+    let currentAuthMode = 'signIn';
 
     function showToast(msg) {{
       const el = document.getElementById('toast');
@@ -1420,8 +1338,72 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     }}
 
     function formatDZD(val) {{
-      const n = Number(val || 0);
-      return n.toLocaleString('fr-FR') + ' DZD';
+      return Number(val || 0).toLocaleString('fr-FR') + ' DZD';
+    }}
+
+    function updateBackButtonVisibility() {{
+      const btn = document.getElementById('btn-nav-back');
+      if (!btn) return;
+      if (navHistoryStack.length > 1 || activeTab !== 'showroom') {{
+        btn.classList.remove('hidden');
+        btn.classList.add('inline-flex');
+      }} else {{
+        btn.classList.add('hidden');
+        btn.classList.remove('inline-flex');
+      }}
+    }}
+
+    function navigateTo(tab, pushHistory = true) {{
+      if (!['showroom', 'seller', 'admin'].includes(tab)) tab = 'showroom';
+      activeTab = tab;
+
+      ['showroom', 'seller', 'admin'].forEach(t => {{
+        const sec = document.getElementById(`section-${{t}}`);
+        if (sec) sec.classList.toggle('hidden', t !== tab);
+        const btn = document.getElementById(`tab-${{t}}`);
+        if (!btn || t === 'admin') return;
+        btn.className = t === tab
+          ? 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-electric text-white transition'
+          : 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-surface text-slate-300 hover:text-white border border-slate-700/60 transition';
+      }});
+
+      if (pushHistory) {{
+        if (navHistoryStack[navHistoryStack.length - 1] !== tab) {{
+          navHistoryStack.push(tab);
+        }}
+        window.history.pushState({{ tab, negotiationId: activeNegotiationId }}, '', `#${{tab}}`);
+      }}
+      updateBackButtonVisibility();
+    }}
+
+    function goBackSmart() {{
+      if (navHistoryStack.length > 1) {{
+        navHistoryStack.pop();
+        const prev = navHistoryStack[navHistoryStack.length - 1] || 'showroom';
+        navigateTo(prev, false);
+        window.history.replaceState({{ tab: prev, negotiationId: activeNegotiationId }}, '', `#${{prev}}`);
+      }} else if (activeTab !== 'showroom') {{
+        navHistoryStack = ['showroom'];
+        navigateTo('showroom', false);
+        window.history.replaceState({{ tab: 'showroom', negotiationId: activeNegotiationId }}, '', '#showroom');
+      }}
+    }}
+
+    window.addEventListener('popstate', (event) => {{
+      const st = event.state;
+      if (st && st.tab) {{
+        navigateTo(st.tab, false);
+        if (st.negotiationId && st.negotiationId !== activeNegotiationId) {{
+          selectNegotiation(st.negotiationId, false);
+        }}
+      }} else {{
+        const hashTab = (window.location.hash || '').replace('#', '');
+        navigateTo(['showroom', 'seller', 'admin'].includes(hashTab) ? hashTab : 'showroom', false);
+      }}
+    }});
+
+    function scrollToChat() {{
+      document.getElementById('chat-section')?.scrollIntoView({{ behavior: 'smooth' }});
     }}
 
     function validatePhotoCount(input) {{
@@ -1457,18 +1439,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         throw new Error(data.detail || `Erreur API (${{res.status}})`);
       }}
       return data;
-    }}
-
-    function switchTab(tab) {{
-      ['showroom', 'seller', 'admin'].forEach(t => {{
-        document.getElementById(`section-${{t}}`).classList.toggle('hidden', t !== tab);
-        const btn = document.getElementById(`tab-${{t}}`);
-        if (!btn) return;
-        if (t === 'admin') return;
-        btn.className = t === tab
-          ? 'px-4 py-2 rounded-xl text-sm font-semibold bg-electric text-white transition'
-          : 'px-4 py-2 rounded-xl text-sm font-semibold bg-surface text-slate-300 hover:text-white border border-slate-700/60 transition';
-      }});
     }}
 
     async function setPreferredRole(role) {{
@@ -1512,8 +1482,18 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         (!filterWilaya || (v.wilaya || '').toLowerCase().includes(filterWilaya))
       );
 
+      // Peupler le sélecteur rapide de démarrage de salon dans la zone Chat
+      const quickVehicleSelect = document.getElementById('vehicle-quick-start-select');
+      if (quickVehicleSelect) {{
+        const allAvailable = vehiclesCache.filter(v => ['published', 'negotiating', 'meeting_unlocked'].includes(v.status));
+        quickVehicleSelect.innerHTML = allAvailable.length
+          ? `<option value="">-- Choisir un véhicule (${{allAvailable.length}} dispo) --</option>` +
+            allAvailable.map(v => `<option value="${{v.id}}">${{v.brand}} ${{v.model}} (${{v.year}}) - ${{v.wilaya}}</option>`).join('')
+          : `<option value="">-- Aucun véhicule publié pour le moment --</option>`;
+      }}
+
       if (!publicVehicles.length) {{
-        grid.innerHTML = `<div class="col-span-full glass rounded-2xl p-8 text-center text-sm text-slate-400">Aucun véhicule publié correspondant à ce filtre pour le moment.</div>`;
+        grid.innerHTML = `<div class="col-span-full glass rounded-2xl p-8 text-center text-sm text-slate-400">Aucun véhicule publié pour le moment. ${{(currentUser?.role === 'admin') ? 'Va dans « Tour de Contrôle Admin » pour publier un véhicule soumis.' : 'Dépose un véhicule dans « Espace Vendeur » ou attends la validation du courtier.'}}</div>`;
       }} else {{
         grid.innerHTML = publicVehicles.map(v => {{
           const mainPhoto = (v.photos && v.photos[0]?.public_url) || '';
@@ -1552,7 +1532,6 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         }}).join('');
       }}
 
-      // Mes véhicules côté vendeur
       const myList = document.getElementById('seller-my-vehicles');
       const mine = vehiclesCache.filter(v => v.seller_clerk_id === currentUser?.clerk_user_id);
       myList.innerHTML = mine.length ? mine.map(v => `
@@ -1566,10 +1545,9 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         </div>
       `).join('') : `<div class="text-xs text-slate-500">Aucun véhicule déposé pour le moment.</div>`;
 
-      // Tour de contrôle admin
       if (currentUser?.role === 'admin') {{
         const adminBox = document.getElementById('admin-vehicles-list');
-        adminBox.innerHTML = vehiclesCache.map(v => `
+        adminBox.innerHTML = vehiclesCache.length ? vehiclesCache.map(v => `
           <div class="p-4 rounded-xl bg-surface border border-slate-800 flex flex-wrap items-center justify-between gap-4">
             <div class="space-y-1">
               <div class="font-bold text-white text-sm">${{v.brand}} ${{v.model}} (${{v.year}}) — <span class="text-cyanlux">${{v.wilaya}}</span></div>
@@ -1593,7 +1571,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
               </button>
             </div>
           </div>
-        `).join('');
+        `).join('') : `<div class="text-xs text-slate-400">Aucun véhicule soumis pour le moment.</div>`;
       }}
     }}
 
@@ -1639,8 +1617,22 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
 
     function renderNegotiationsList() {{
       const box = document.getElementById('negotiations-list');
+      const selectEl = document.getElementById('salon-quick-select');
+      const countEl = document.getElementById('nav-neg-count');
+      if (countEl) countEl.textContent = String(negotiationsCache.length);
+
+      if (selectEl) {{
+        if (!negotiationsCache.length) {{
+          selectEl.innerHTML = `<option value="">-- Aucun salon actif (démarre-en un à droite) --</option>`;
+        }} else {{
+          selectEl.innerHTML = negotiationsCache.map(n =>
+            `<option value="${{n.id}}" ${{n.id === activeNegotiationId ? 'selected' : ''}}>${{n.vehicle_label || 'Véhicule'}} (${{n.meeting_unlocked ? 'Tripartite' : 'Filtré'}})</option>`
+          ).join('');
+        }}
+      }}
+
       if (!negotiationsCache.length) {{
-        box.innerHTML = `<div class="text-xs text-slate-500 p-3">Aucune négociation active.</div>`;
+        box.innerHTML = `<div class="text-xs text-slate-500 p-3 rounded-xl bg-obsidian/50 border border-slate-800">Aucun salon actif. Sélectionne un véhicule ci-dessus et clique sur « Ouvrir Salon ».</div>`;
         return;
       }}
       box.innerHTML = negotiationsCache.map(n => {{
@@ -1660,6 +1652,16 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       }}).join('');
     }}
 
+    async function quickStartSelectedVehicle() {{
+      const sel = document.getElementById('vehicle-quick-start-select');
+      const vid = sel?.value;
+      if (!vid) {{
+        showToast('Choisis d’abord un véhicule publié dans la liste.');
+        return;
+      }}
+      await startNegotiation(vid);
+    }}
+
     async function startNegotiation(vehicleId) {{
       try {{
         const data = await apiFetch('/api/negotiations/start', {{
@@ -1671,22 +1673,26 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         }});
         await refreshNegotiations();
         await selectNegotiation(data.negotiation.id);
-        document.getElementById('chat-header').scrollIntoView({{ behavior: 'smooth' }});
+        scrollToChat();
       }} catch (err) {{
         showToast(err.message);
       }}
     }}
 
-    async function selectNegotiation(negId) {{
+    async function selectNegotiation(negId, pushHistory = true) {{
       activeNegotiationId = negId;
       renderNegotiationsList();
+      if (pushHistory) {{
+        window.history.pushState({{ tab: activeTab, negotiationId: negId }}, '', `#${{activeTab}}`);
+      }}
       try {{
         const data = await apiFetch(`/api/negotiations/${{negId}}/messages`);
         const neg = data.negotiation;
-        document.getElementById('chat-title').textContent = `Salon ${{neg.meeting_unlocked ? 'Tripartite « Se Rencontrer »' : 'Filtré Courtier ↔ Acheteur'}}`;
+        const matchedInfo = negotiationsCache.find(x => x.id === negId);
+        document.getElementById('chat-title').textContent = `${{matchedInfo?.vehicle_label || 'Salon'}} — ${{neg.meeting_unlocked ? 'Tripartite « Se Rencontrer »' : 'Filtré Courtier ↔ Acheteur'}}`;
         document.getElementById('chat-subtitle').textContent = neg.meeting_unlocked
           ? `Réunion active : Vendeur + Acheteur + Courtier (Superviseur) • Prix convenu : ${{formatDZD(neg.agreed_price_dzd)}}`
-          : 'Messagerie protégée : l’acheteur et le vendeur n’échangent pas directement avant validation.';
+          : 'Messagerie protégée : échanges filtrés en temps réel avec le courtier Balex.';
 
         const unlockBox = document.getElementById('admin-unlock-controls');
         if (currentUser?.role === 'admin') {{
@@ -1727,15 +1733,21 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
 
     async function sendChatMessage(e) {{
       e.preventDefault();
-      if (!activeNegotiationId) {{
-        showToast('Sélectionne d’abord un salon de négociation.');
-        return;
-      }}
       const input = document.getElementById('chat-input');
       const text = input.value.trim();
       if (!text) return;
-      input.value = '';
 
+      // Si aucun salon n'est encore sélectionné mais qu'un salon existe, on sélectionne automatiquement le 1er
+      if (!activeNegotiationId && negotiationsCache.length > 0) {{
+        await selectNegotiation(negotiationsCache[0].id);
+      }}
+
+      if (!activeNegotiationId) {{
+        showToast('Choisis d’abord un véhicule dans « Démarrer sur un véhicule » ci-dessus.');
+        return;
+      }}
+
+      input.value = '';
       if (roomWs && roomWs.readyState === WebSocket.OPEN) {{
         roomWs.send(JSON.stringify({{ type: 'chat_message', content: text }}));
       }} else {{
@@ -1830,10 +1842,42 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       const nData = await apiFetch('/api/negotiations');
       negotiationsCache = nData.negotiations || [];
       renderNegotiationsList();
+      // Sélection automatique du premier salon s'il existe et qu'aucun n'est actif
+      if (!activeNegotiationId && negotiationsCache.length > 0) {{
+        await selectNegotiation(negotiationsCache[0].id, false);
+      }}
     }}
 
     async function refreshAll() {{
       await Promise.all([refreshVehicles(), refreshNegotiations()]);
+    }}
+
+    function renderClerkAuthWidget(mode = 'signIn') {{
+      currentAuthMode = mode;
+      const container = document.getElementById('clerk-auth-widget');
+      const btnIn = document.getElementById('auth-mode-signin');
+      const btnUp = document.getElementById('auth-mode-signup');
+      if (!container || !window.Clerk) return;
+
+      if (mode === 'signIn') {{
+        btnIn.className = 'py-2 rounded-lg text-xs font-bold bg-electric text-white transition';
+        btnUp.className = 'py-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition';
+        window.Clerk.unmountSignUp?.(container);
+        window.Clerk.mountSignIn(container, {{
+          routing: 'virtual',
+          fallbackRedirectUrl: window.location.origin + '/',
+          signUpFallbackRedirectUrl: window.location.origin + '/',
+        }});
+      }} else {{
+        btnUp.className = 'py-2 rounded-lg text-xs font-bold bg-electric text-white transition';
+        btnIn.className = 'py-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition';
+        window.Clerk.unmountSignIn?.(container);
+        window.Clerk.mountSignUp(container, {{
+          routing: 'virtual',
+          fallbackRedirectUrl: window.location.origin + '/',
+          signInFallbackRedirectUrl: window.location.origin + '/',
+        }});
+      }}
     }}
 
     window.addEventListener('load', async () => {{
@@ -1852,12 +1896,18 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         if (window.Clerk.user && window.Clerk.session) {{
           document.getElementById('auth-screen').classList.add('hidden');
           document.getElementById('dashboard-screen').classList.remove('hidden');
-          window.Clerk.mountUserButton(document.getElementById('clerk-auth-area'));
+          window.Clerk.mountUserButton(document.getElementById('clerk-auth-area'), {{
+            afterSignOutUrl: window.location.origin + '/'
+          }});
 
           try {{
             const me = await apiFetch('/api/me');
             currentUser = me.user;
             renderUserBadge();
+            const initialHash = (window.location.hash || '').replace('#', '');
+            const startTab = ['showroom', 'seller', 'admin'].includes(initialHash) ? initialHash : 'showroom';
+            window.history.replaceState({{ tab: startTab, negotiationId: null }}, '', `#${{startTab}}`);
+            navigateTo(startTab, false);
             connectGlobalWebSocket();
             await refreshAll();
           }} catch (err) {{
@@ -1867,7 +1917,8 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
           document.getElementById('auth-screen').classList.remove('hidden');
           document.getElementById('dashboard-screen').classList.add('hidden');
           document.getElementById('user-pill').classList.add('hidden');
-          window.Clerk.mountSignIn(document.getElementById('clerk-sign-in'));
+          document.getElementById('btn-nav-back').classList.add('hidden');
+          renderClerkAuthWidget(currentAuthMode);
         }}
       }};
 
